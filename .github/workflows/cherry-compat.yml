@@ -1,0 +1,114 @@
+name: Publish signed Cherry compatibility feed
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published signed Cherry release tag
+        required: true
+        type: string
+      source:
+        description: Public release repository
+        required: true
+        type: choice
+        default: Cherry-Browser
+        options:
+          - Cherry-Browser
+          - cherry-releases
+
+permissions: {}
+concurrency:
+  group: cherry-compat-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'TRechee/trechee.github.io' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch public assets and verify signature and exact installer
+        env:
+          TAG: ${{ inputs.tag }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})$ ]]
+          case "$SOURCE" in Cherry-Browser|cherry-releases) ;; *) exit 1 ;; esac
+          installer="Cherry-${TAG#v}-Windows-x64-Setup.exe"
+          mkdir -p "$RUNNER_TEMP/cherry-release" site/cherry-releases/releases
+          base="https://github.com/TRechee/$SOURCE/releases/download/$TAG"
+          for asset in latest.json latest.json.sig "$installer"; do
+            case "$asset" in latest.json) limit=16384 ;; latest.json.sig) limit=64 ;; *) limit=268435456 ;; esac
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 --max-time 90 --max-filesize "$limit" --output "$RUNNER_TEMP/cherry-release/$asset" "$base/$asset"
+          done
+          python3 - <<'PY'
+          import base64, hashlib, json, os, shutil, subprocess
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP']) / 'cherry-release'
+          version = os.environ['TAG'][1:]
+          name = f'Cherry-{version}-Windows-x64-Setup.exe'
+          url = f'https://trechee.github.io/cherry-releases/releases/{name}'
+          manifest, detached = root / 'latest.json', root / 'latest.json.sig'
+          if not 1 <= manifest.stat().st_size <= 16384 or detached.stat().st_size != 64:
+              raise SystemExit('Invalid metadata size')
+          raw = detached.read_bytes()
+
+          def der_integer(value):
+              value = value.lstrip(b'\x00') or b'\x00'
+              if value[0] & 128:
+                  value = b'\x00' + value
+              return bytes((2, len(value))) + value
+
+          pair = der_integer(raw[:32]) + der_integer(raw[32:])
+          sig, key = root / 'signature.der', root / 'public.der'
+          sig.write_bytes(bytes((48, len(pair))) + pair)
+          key.write_bytes(base64.b64decode('MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkzmH6kKPzMfP/xEGDbSpz2E/5hEpalvcCaYBxp220UBhD+x1taeA2C9GgmfIiLGc64xx18hnONizbqUpPV5bBw==', validate=True))
+          subprocess.run(['openssl', 'dgst', '-sha256', '-keyform', 'DER', '-verify', str(key), '-signature', str(sig), str(manifest)], check=True)
+
+          def unique(pairs):
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise ValueError('Duplicate metadata field')
+              return result
+
+          data = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
+          installer = root / name
+          size = installer.stat().st_size
+          if not 1 <= size <= 268435456:
+              raise SystemExit('Installer outside allowed size range')
+          with installer.open('rb') as handle:
+              digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+          expected = dict(schema=1, version=version, platform='win-x64', size=size, sha256=digest, url=url)
+          if not isinstance(data, dict) or type(data.get('schema')) is not int or type(data.get('size')) is not int or not isinstance(data.get('sha256'), str) or dict(data, sha256=data['sha256'].lower()) != expected:
+              raise SystemExit('Signed metadata does not match the installer')
+
+          page = Path('site')
+          out = page / 'cherry-releases'
+          shutil.copyfile(installer, out / 'releases' / name)
+          shutil.copyfile(manifest, out / 'latest.json')
+          shutil.copyfile(detached, out / 'latest.json.sig')
+          print(f'Verified Cherry {version}: {size} bytes; SHA256 {digest}')
+          home = '<!doctype html><html lang="en"><meta charset="utf-8"><title>Cherry Browser updates</title><main><h1>Cherry Browser updates</h1><p>'
+          (page / 'index.html').write_text(home + '<a href="/cherry-releases/">Signed update channel</a></p></main></html>', encoding='utf-8')
+          (out / 'index.html').write_text(home + f'<a href="releases/{name}">Cherry {version} for Windows x64</a></p></main></html>', encoding='utf-8')
+          (page / 'cherry-feed-status.txt').write_text(f'Cherry compatibility feed {version}; setup SHA256 {digest}\n', encoding='utf-8')
+          PY
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy verified files to Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
